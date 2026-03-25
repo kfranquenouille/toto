@@ -1,0 +1,103 @@
+name: Deploy to Cloud Run
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+env:
+  REGION: europe-west9
+  REPO_NAME: app-repo
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Job: Terraform Plan (Runs on PRs)
+  # -------------------------------------------------------------------------
+  plan-dev:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER_DEV }}
+          service_account: ${{ secrets.WIF_SA_DEV }}
+      - uses: hashicorp/setup-terraform@v3
+      - name: Init & Plan (Dev)
+        run: |
+          cd environments/dev
+          terraform init -backend-config="bucket=${{ secrets.TF_STATE_BUCKET_DEV }}"
+          terraform plan -var="project_id=${{ vars.GCP_PROJECT_ID_DEV }}" -var="github_repository=${{ github.repository }}"
+
+  plan-prod:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER_PROD }}
+          service_account: ${{ secrets.WIF_SA_PROD }}
+      - uses: hashicorp/setup-terraform@v3
+      - name: Init & Plan (Prod)
+        run: |
+          cd environments/prod
+          terraform init -backend-config="bucket=${{ secrets.TF_STATE_BUCKET_PROD }}"
+          terraform plan -var="project_id=${{ vars.GCP_PROJECT_ID_PROD }}" -var="github_repository=${{ github.repository }}"
+
+  # -------------------------------------------------------------------------
+  # Job: Build & Deploy (Runs on Push to Main)
+  # -------------------------------------------------------------------------
+  deploy-prod:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # Authenticate to PROD for AR push and Deployment
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.WIF_PROVIDER_PROD }}
+          service_account: ${{ secrets.WIF_SA_PROD }}
+
+      - name: Set up Cloud SDK
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Configure Docker
+        run: gcloud auth configure-docker ${{ env.REGION }}-docker.pkg.dev
+
+      - name: Build and Push Docker Image
+        env:
+          IMAGE_TAG: ${{ github.sha }}
+        run: |
+          # Push to PROD Artifact Registry
+          IMAGE_URI="${{ env.REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID_PROD }}/app-repo-prod/hello-world:${{ env.IMAGE_TAG }}"
+          docker build -t $IMAGE_URI ./app
+          docker push $IMAGE_URI
+          echo "IMAGE_URI=$IMAGE_URI" >> $GITHUB_ENV
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: Terraform Init & Apply (Prod)
+        run: |
+          cd environments/prod
+          terraform init -backend-config="bucket=${{ secrets.TF_STATE_BUCKET_PROD }}"
+          terraform apply -auto-approve \
+            -var="project_id=${{ vars.GCP_PROJECT_ID_PROD }}" \
+            -var="github_repository=${{ github.repository }}" \
+            -var="container_image=${{ env.IMAGE_URI }}"

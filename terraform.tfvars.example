@@ -1,0 +1,5 @@
+project_id        = "your-gcp-project-id"
+region            = "europe-west9"
+service_name      = "hello-world"
+github_repository = "your-github-user/your-repo-name"
+# container_image is optional, defaults to public hello-world if not provided
