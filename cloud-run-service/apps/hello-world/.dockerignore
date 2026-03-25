@@ -1,0 +1,10 @@
+# Docker ignore file
+.git
+.gitignore
+.gemini
+specs
+envs
+backend
+README.md
+Dockerfile
+.dockerignore
