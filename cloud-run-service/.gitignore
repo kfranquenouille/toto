@@ -1,0 +1,5 @@
+# Terraform gitignore
+.terraform/
+*.tfstate*
+.terraform.lock.hcl
+*.tfplan

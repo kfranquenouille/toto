@@ -1,0 +1,6 @@
+# Terraform gitignore for module development
+.terraform/
+*.tfstate*
+*.tfvars
+.terraform.lock.hcl
+*.tfplan
