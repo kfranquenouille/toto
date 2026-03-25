@@ -1,0 +1,180 @@
+name: Infrastructure CI/CD (GitFlow Branching Model)
+
+on:
+  push:
+    branches:
+      - dev
+      - staging
+      - main
+    paths:
+      - "cloud-run-service/backend/**"
+      - "cloud-run-service/envs/**"
+      - "cloud-run-service/modules/**"
+  pull_request:
+    branches:
+      - dev
+      - staging
+      - main
+    paths:
+      - "cloud-run-service/backend/**"
+      - "cloud-run-service/envs/**"
+      - "cloud-run-service/modules/**"
+
+env:
+  WIF_PROVIDER: ${{ secrets.GCP_WIF_PROVIDER_NAME }}
+  SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT_EMAIL }}
+  TF_VERSION: "1.7.0"
+
+jobs:
+  # Détermination de l'environnement cible
+  setup:
+    name: Set Environment Target
+    runs-on: ubuntu-latest
+    outputs:
+      target_env: ${{ steps.set-env.outputs.target_env }}
+    steps:
+      - id: set-env
+        run: |
+          if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+            BRANCH="${{ github.base_ref }}"
+          else
+            BRANCH="${{ github.ref_name }}"
+          fi
+
+          case "$BRANCH" in
+            dev)     echo "target_env=dev" >> $GITHUB_OUTPUT ;;
+            staging) echo "target_env=staging" >> $GITHUB_OUTPUT ;;
+            main)    echo "target_env=prod" >> $GITHUB_OUTPUT ;;
+          esac
+
+  # Vérification du flux de branches (ex: staging ne peut venir que de dev)
+  branch-check:
+    name: Branch Flow Validation
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate Source Branch
+        run: |
+          BASE="${{ github.base_ref }}"
+          HEAD="${{ github.head_ref }}"
+
+          if [[ "$BASE" == "staging" && "$HEAD" != "dev" ]]; then
+            echo "::error::Pull requests to staging MUST come from the dev branch."
+            exit 1
+          fi
+
+          if [[ "$BASE" == "main" && "$HEAD" != "staging" ]]; then
+            echo "::error::Pull requests to main MUST come from the staging branch."
+            exit 1
+          fi
+
+  terraform-plan:
+    name: Terraform Plan
+    needs: [setup, branch-check]
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          token_format: access_token
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.SERVICE_ACCOUNT }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+  
+      - name: Terraform Init Backend
+        run: terraform init
+        working-directory: cloud-run-service/backend
+
+      - name: Terraform Validate Backend
+        run: terraform validate
+        working-directory: cloud-run-service/backend
+
+      - name: Terraform Plan Backend
+        run: terraform plan
+        working-directory: cloud-run-service/backend
+      - name: Terraform Init Backend
+        run: terraform init
+        working-directory: cloud-run-service/backend
+        
+      - name: Terraform Apply Backend & Check Status
+        working-directory: cloud-run-service/backend
+        run: |
+          terraform apply -auto-approve -no-color 2> tf_error.log || true
+          
+          if [[ -s tf_error.log ]]; then
+            if grep -q "Your previous request to create the named bucket succeeded and you already own it" tf_error.log; then
+              echo "Bucket already exists, which is acceptable. Continuing..."
+            else
+              echo "::error::Terraform apply for backend failed with an unexpected error:"
+              cat tf_error.log
+              exit 1
+            fi
+          fi
+
+      - name: Terraform Init
+        run: terraform init
+        working-directory: cloud-run-service/envs/${{ needs.setup.outputs.target_env }}
+
+      - name: Terraform Plan
+        id: plan
+        run: |
+          terraform plan -no-color -out=tfplan
+          terraform show -no-color tfplan > tfplan.txt
+        working-directory: cloud-run-service/envs/${{ needs.setup.outputs.target_env }}
+
+      - name: Add Plan to Summary
+        run: |
+          echo "### Terraform Plan for ${{ needs.setup.outputs.target_env }}" >> $GITHUB_STEP_SUMMARY
+          echo "```hcl" >> $GITHUB_STEP_SUMMARY
+          cat cloud-run-service/envs/${{ needs.setup.outputs.target_env }}/tfplan.txt >> $GITHUB_STEP_SUMMARY
+          echo "```" >> $GITHUB_STEP_SUMMARY
+
+  terraform-apply:
+    name: Terraform Apply
+    needs: setup
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    
+    environment: ${{ needs.setup.outputs.target_env }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Authenticate to Google Cloud
+        id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          token_format: access_token
+          workload_identity_provider: ${{ env.WIF_PROVIDER }}
+          service_account: ${{ env.SERVICE_ACCOUNT }}
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Terraform Init
+        run: terraform init
+        working-directory: cloud-run-service/envs/${{ needs.setup.outputs.target_env }}
+
+      - name: Terraform Apply
+        run: terraform apply -auto-approve
+        working-directory: cloud-run-service/envs/${{ needs.setup.outputs.target_env }}
